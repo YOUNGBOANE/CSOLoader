@@ -13,6 +13,12 @@
 #include "elf_util.h"
 
 #define MAX_DEPS 64
+#define MAX_ATEXIT_SLOTS 16
+
+struct cso_hooked_slot {
+  ElfW(Addr) *addr;
+  ElfW(Addr) orig_val;
+};
 
 struct tls_indices_data {
   void **indices;
@@ -40,6 +46,9 @@ struct linker {
 
   struct loaded_dep dependencies[MAX_DEPS];
   int dep_count;
+
+  struct cso_hooked_slot atexit_slots[MAX_ATEXIT_SLOTS];
+  int atexit_slot_count;
 
   size_t main_map_size;
   bool is_linked;

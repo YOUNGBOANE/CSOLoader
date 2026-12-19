@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -173,6 +174,137 @@ static inline uintptr_t _page_start(uintptr_t addr) {
 
 static inline uintptr_t _page_end(uintptr_t addr) {
   return ALIGN_DOWN(addr + system_page_size - 1, system_page_size);
+}
+
+struct _cso_atexit_entry {
+  void (*func)(void *);
+  void *arg;
+  void *dso;
+};
+
+static pthread_mutex_t g_atexit_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct _cso_atexit_entry *g_atexit_entries = NULL;
+static size_t g_atexit_count = 0;
+static size_t g_atexit_capacity = 0;
+
+static int _linker_custom_cxa_atexit(void (*func)(void *), void *arg, void *dso) {
+  if (!func) return 0;
+
+  pthread_mutex_lock(&g_atexit_mutex);
+  if (g_atexit_count >= g_atexit_capacity) {
+    size_t new_cap = g_atexit_capacity == 0 ? 16 : g_atexit_capacity * 2;
+    struct _cso_atexit_entry *new_arr = realloc(g_atexit_entries, new_cap * sizeof(*new_arr));
+    if (!new_arr) {
+      pthread_mutex_unlock(&g_atexit_mutex);
+      return -1;
+    }
+    g_atexit_entries = new_arr;
+    g_atexit_capacity = new_cap;
+  }
+
+  g_atexit_entries[g_atexit_count++] = (struct _cso_atexit_entry) {
+    .func = func,
+    .arg = arg,
+    .dso = dso
+  };
+  pthread_mutex_unlock(&g_atexit_mutex);
+
+  return 0;
+}
+
+static int _linker_custom_atexit(void (*func)(void)) {
+  return _linker_custom_cxa_atexit((void (*)(void *))func, NULL, NULL);
+}
+
+static void _linker_custom_cxa_finalize(void *dso) {
+  pthread_mutex_lock(&g_atexit_mutex);
+  for (size_t i = g_atexit_count; i > 0; --i) {
+    struct _cso_atexit_entry *e = &g_atexit_entries[i - 1];
+    if (!e->func) continue;
+    if (dso != NULL && e->dso != dso) continue;
+
+    void (*fn)(void *) = e->func;
+    void *arg = e->arg;
+    e->func = NULL;
+    e->arg = NULL;
+    e->dso = NULL;
+
+    pthread_mutex_unlock(&g_atexit_mutex);
+    fn(arg);
+    pthread_mutex_lock(&g_atexit_mutex);
+
+    if (i > g_atexit_count + 1) i = g_atexit_count + 1;
+  }
+  while (g_atexit_count > 0 && g_atexit_entries[g_atexit_count - 1].func == NULL) {
+    g_atexit_count--;
+  }
+  pthread_mutex_unlock(&g_atexit_mutex);
+}
+
+static void _linker_finalize_atexit_range(void *base, size_t size) {
+  if (!base || size == 0) return;
+
+  uintptr_t lo = (uintptr_t)base;
+  uintptr_t hi = lo + size;
+
+  pthread_mutex_lock(&g_atexit_mutex);
+  for (size_t i = g_atexit_count; i > 0; --i) {
+    struct _cso_atexit_entry *e = &g_atexit_entries[i - 1];
+    if (!e->func) continue;
+    uintptr_t d = (uintptr_t)e->dso;
+    if (d < lo || d >= hi) continue;
+
+    void (*fn)(void *) = e->func;
+    void *arg = e->arg;
+    e->func = NULL;
+    e->arg = NULL;
+    e->dso = NULL;
+
+    pthread_mutex_unlock(&g_atexit_mutex);
+    fn(arg);
+    pthread_mutex_lock(&g_atexit_mutex);
+
+    if (i > g_atexit_count + 1) i = g_atexit_count + 1;
+  }
+  while (g_atexit_count > 0 && g_atexit_entries[g_atexit_count - 1].func == NULL) {
+    g_atexit_count--;
+  }
+  pthread_mutex_unlock(&g_atexit_mutex);
+}
+
+static void _linker_record_atexit_slot(struct linker *linker, ElfW(Addr) *addr, ElfW(Addr) orig_val) {
+  if (linker->atexit_slot_count >= MAX_ATEXIT_SLOTS) return;
+
+  linker->atexit_slots[linker->atexit_slot_count++] = (struct cso_hooked_slot) {
+    .addr = addr,
+    .orig_val = orig_val
+  };
+}
+
+static void _linker_restore_atexit_slots(struct linker *linker) {
+  for (int i = 0; i < linker->atexit_slot_count; i++) {
+    ElfW(Addr) *slot = linker->atexit_slots[i].addr;
+    if (!slot) continue;
+
+    uintptr_t page = _page_start((uintptr_t)slot);
+    bool made_writable = (mprotect((void *)page, system_page_size, PROT_READ | PROT_WRITE) == 0);
+    *slot = linker->atexit_slots[i].orig_val;
+    if (made_writable) {
+      /* Note: RELRO pages may originally be PROT_READ; restore PROT_READ if within PT_GNU_RELRO */
+      ElfW(Phdr) *phdr = (ElfW(Phdr) *)((uintptr_t)linker->img->header + linker->img->header->e_phoff);
+      ElfW(Addr) load_bias = (ElfW(Addr))linker->img->base - linker->img->bias;
+      for (int j = 0; j < linker->img->header->e_phnum; j++) {
+        if (phdr[j].p_type != PT_GNU_RELRO) continue;
+        uintptr_t r_start = _page_start(phdr[j].p_vaddr + load_bias);
+        uintptr_t r_end = _page_end(phdr[j].p_vaddr + phdr[j].p_memsz + load_bias);
+        if (page >= r_start && page < r_end) {
+          mprotect((void *)page, system_page_size, PROT_READ);
+          break;
+        }
+      }
+    }
+  }
+  linker->atexit_slot_count = 0;
 }
 
 /* INFO: Internal functions START */
@@ -424,7 +556,9 @@ bool linker_init(struct linker *linker, struct csoloader_elf *img) {
   linker->is_linked = false;
   linker->main_map_size = 0;
   linker->dep_count = 0;
+  linker->atexit_slot_count = 0;
   memset(&linker->tls_indices, 0, sizeof(linker->tls_indices));
+  memset(linker->atexit_slots, 0, sizeof(linker->atexit_slots));
 
   memset(linker->dependencies, 0, sizeof(linker->dependencies));
 
@@ -439,6 +573,7 @@ static void _linker_run_dependency_destructors(struct loaded_dep *dep) {
   if (!dep->img || !dep->is_manual_load) return;
 
   _linker_call_destructors(dep->img);
+  _linker_finalize_atexit_range(dep->img->base, dep->map_size);
   unregister_eh_frame_for_library(dep->img);
   unregister_custom_library_for_backtrace(dep->img);
 }
@@ -476,6 +611,7 @@ void linker_destroy(struct linker *linker) {
 
   if (linker->is_linked) {
     _linker_call_destructors(linker->img);
+    _linker_finalize_atexit_range(main_base, main_map_size);
     unregister_eh_frame_for_library(linker->img);
     unregister_custom_library_for_backtrace(linker->img);
   }
@@ -498,6 +634,8 @@ void linker_destroy(struct linker *linker) {
 
 /* INFO: Free resources related to the library without unloading it */
 void linker_abandon(struct linker *linker) {
+  _linker_restore_atexit_slots(linker);
+
   _linker_release_dependencies(linker, false, false);
 
   if (linker->img && linker->is_linked) {
@@ -548,6 +686,41 @@ static int _linker_load_one_segment(int fd, ElfW(Phdr) *phdr, ElfW(Addr) bias, o
   if (phdr->p_flags & PF_R) prot |= PROT_READ;
   if (phdr->p_flags & PF_W) prot |= PROT_WRITE;
   if (phdr->p_flags & PF_X) prot |= PROT_EXEC;
+
+  /* INFO: Prefer anonymous memory so loaded modules do not expose file paths in /proc/self/maps.
+             Fall back to file-backed mmap only if mprotect(PROT_EXEC) is blocked (e.g. isolated_app without execmem). */
+  size_t page_len = page_end - page_start;
+  if (mprotect((void *)page_start, page_len, PROT_READ | PROT_WRITE) == 0) {
+    size_t total_read = 0;
+    while (total_read < phdr->p_filesz) {
+      ssize_t n = pread(fd, (char *)seg_start + total_read, phdr->p_filesz - total_read,
+                        file_off + (off_t)phdr->p_offset + (off_t)total_read);
+      if (n < 0) {
+        if (errno == EINTR) continue;
+        break;
+      }
+      if (n == 0) break;
+      total_read += (size_t)n;
+    }
+
+    if (total_read == phdr->p_filesz) {
+      if (seg_end > file_end) {
+        memset((void *)file_end, 0, seg_end - file_end);
+      }
+
+      if ((prot & PROT_EXEC) && (prot & PROT_READ)) {
+        __builtin___clear_cache((char *)page_start, (char *)page_end);
+      }
+
+      if (mprotect((void *)page_start, page_len, prot) == 0) {
+        return 0;
+      }
+
+      LOGW("Anonymous segment mprotect(%d) failed (%s), falling back to file-backed mmap", prot, strerror(errno));
+    } else {
+      LOGW("Anonymous segment pread short (%zu/%zu), falling back to file-backed mmap", total_read, (size_t)phdr->p_filesz);
+    }
+  }
 
   /* INFO: If it needs WRITE, then mmap without it, and later add that
              permission to avoid issues. */
@@ -1282,6 +1455,24 @@ static bool _linker_process_unified_relocation(struct linker *linker, struct loa
         *target_addr = (ElfW(Addr))__tls_get_addr;
 
         return true;
+      }
+
+      if (strcmp(sym_name, "__cxa_atexit") == 0 ||
+          strcmp(sym_name, "__cxa_finalize") == 0 ||
+          strcmp(sym_name, "atexit") == 0) {
+        ElfW(Addr) addend = is_rela ? r->r_addend : (r->type == R_GENERIC_ABSOLUTE ? *(ElfW(Addr) *)target_addr : 0);
+        ElfW(Addr) orig_val = (ElfW(Addr))sym.addr + addend;
+        void *hook_fn = NULL;
+        if (strcmp(sym_name, "__cxa_atexit") == 0) hook_fn = (void *)_linker_custom_cxa_atexit;
+        else if (strcmp(sym_name, "__cxa_finalize") == 0) hook_fn = (void *)_linker_custom_cxa_finalize;
+        else hook_fn = (void *)_linker_custom_atexit;
+
+        if (addend == 0 && (r->type == R_GENERIC_GLOB_DAT || r->type == R_GENERIC_JUMP_SLOT || r->type == R_GENERIC_ABSOLUTE)) {
+          _linker_record_atexit_slot(linker, target_addr, orig_val);
+          *target_addr = (ElfW(Addr))hook_fn;
+          LOGD("Special case for %s: routed to internal CSOLoader atexit table", sym_name);
+          return true;
+        }
       }
 
       switch (r->type) {
@@ -2153,4 +2344,13 @@ void linker_deinit(void) {
 
   pthread_mutex_destroy(&g_tls_mutex);
   g_tls_mutex = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+
+  pthread_mutex_lock(&g_atexit_mutex);
+  free(g_atexit_entries);
+  g_atexit_entries = NULL;
+  g_atexit_count = 0;
+  g_atexit_capacity = 0;
+  pthread_mutex_unlock(&g_atexit_mutex);
+  pthread_mutex_destroy(&g_atexit_mutex);
+  g_atexit_mutex = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
 }
